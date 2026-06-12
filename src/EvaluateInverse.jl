@@ -32,7 +32,7 @@ function eval_inverse_tree_array(
     node_to_invert_at::N,
     y::AbstractVector{T};
     eval_kws...,
-) where {T,N<:AbstractExpressionNode{T,2}}
+) where {T,D,N<:AbstractExpressionNode{T,D}}
     if preserve_sharing(tree)
         throw(
             ArgumentError(
@@ -46,137 +46,110 @@ function eval_inverse_tree_array(
     return (result.x, result.ok && !is_bad_array(result.x))
 end
 
-function eval_inverse_tree_array(
-    tree::N,
-    X::AbstractMatrix{T},
-    operators::OperatorEnum,
-    node_to_invert_at::N,
-    y::AbstractVector{T};
-    eval_kws...,
-) where {T,D,N<:AbstractExpressionNode{T,D}}
-    throw(
-        ArgumentError(
-            "eval_inverse_tree_array only supports AbstractExpressionNode{T,2}; got $(N)."
-        ),
-    )
-end
-
 @generated function _eval_inverse_tree_array(
     tree::N,
     X::AbstractMatrix{T},
     operators::O,
     node_to_invert_at::N,
-    y::AbstractVector{T},
+    y::Y,
     eval_kws::NamedTuple,
-)::ResultOk where {T,N<:AbstractExpressionNode{T,2},O<:OperatorEnum}
-    op_type = O.parameters[1]  # Tuple{Tuple{unary...}, Tuple{binary...}}
-    nuna = length(op_type.parameters[1].parameters)
-    nbin = length(op_type.parameters[2].parameters)
-    quote
-        tree === node_to_invert_at && return ResultOk(y, true)
-
-        tree.degree == 0 && return ResultOk(y, false)
-
-        if tree.degree == 1 && $nuna > 0
-            op_idx = tree.op
-            Base.Cartesian.@nif(
-                $nuna,
-                i -> i == op_idx,
-                i -> let op = operators.unaops[i]
-                    return dispatch_deg1(
-                        tree, X, op, operators, node_to_invert_at, y, eval_kws
-                    )
+)::ResultOk{
+    Y
+} where {T,D,N<:AbstractExpressionNode{T,D},O<:OperatorEnum,Y<:AbstractVector{T}}
+    op_type = O.parameters[1]
+    nops_by_degree = ntuple(d -> length(op_type.parameters[d].parameters), D)
+    no_matching_degree = :(throw(
+        ArgumentError(
+            "eval_inverse_tree_array cannot invert node degree $(tree.degree) with the configured operators.",
+        ),
+    ))
+    degree_dispatch = no_matching_degree
+    for degree in D:-1:1
+        nops = nops_by_degree[degree]
+        no_matching_op = :(throw(
+            ArgumentError(
+                "eval_inverse_tree_array cannot invert node degree $(tree.degree) with the configured operators.",
+            ),
+        ))
+        op_dispatch = no_matching_op
+        for op_idx in nops:-1:1
+            op_dispatch = :(
+                if tree.op == $op_idx
+                    let op = operators.ops[$degree][$op_idx]
+                        return dispatch_degn(
+                            tree,
+                            X,
+                            Val($degree),
+                            op,
+                            operators,
+                            node_to_invert_at,
+                            y,
+                            eval_kws,
+                        )
+                    end
+                else
+                    $op_dispatch
                 end
-            )
-        elseif tree.degree == 2 && $nbin > 0
-            op_idx = tree.op
-            Base.Cartesian.@nif(
-                $nbin,
-                i -> i == op_idx,
-                i -> let op = operators.binops[i]
-                    return dispatch_deg2(
-                        tree, X, op, operators, node_to_invert_at, y, eval_kws
-                    )
-                end
-            )
-        else
-            throw(
-                ArgumentError(
-                    "eval_inverse_tree_array cannot invert node degree $(tree.degree) with the configured operators.",
-                ),
             )
         end
+        degree_dispatch = :(
+            if degree == $degree
+                $op_dispatch
+            else
+                $degree_dispatch
+            end
+        )
+    end
+
+    return quote
+        tree === node_to_invert_at && return ResultOk(y, true)
+        tree.degree == 0 && return ResultOk(y, false)
+
+        degree = Int(tree.degree)
+        $degree_dispatch
     end
 end
 
-function dispatch_deg1(
+function dispatch_degn(
     tree::N,
     X::AbstractMatrix{T},
+    ::Val{degree},
     op::F,
     operators::OperatorEnum,
     node_to_invert_at::N,
-    y::AbstractVector{T},
+    y::Y,
     eval_kws::NamedTuple,
-) where {F,T,N<:AbstractExpressionNode{T,2}}
-    complete_inv = deg1_invert!(y, op)
+)::ResultOk{Y} where {degree,F,T,D,N<:AbstractExpressionNode{T,D},Y<:AbstractVector{T}}
+    child_to_invert = findfirst(
+        i -> any(Base.Fix1(===, node_to_invert_at), get_child(tree, i)), 1:degree
+    )
+    child_to_invert === nothing && return ResultOk(y, false)
+
+    fixed_values = Vector{AbstractVector{T}}(undef, degree)
+    for i in 1:degree
+        i == child_to_invert && continue
+        result, complete = eval_tree_array(get_child(tree, i), X, operators; eval_kws...)
+        !complete && return ResultOk(y, false)
+        fixed_values[i] = result
+    end
+
+    complete_inv = degn_invert!(y, fixed_values, op, Val(degree), Val(child_to_invert))
     (!complete_inv || is_bad_array(y)) && return ResultOk(y, false)
     return _eval_inverse_tree_array(
-        get_child(tree, 1), X, operators, node_to_invert_at, y, eval_kws
+        get_child(tree, child_to_invert), X, operators, node_to_invert_at, y, eval_kws
     )
 end
 
-function dispatch_deg2(
-    tree::N,
-    X::AbstractMatrix{T},
+function degn_invert!(
+    y::Y,
+    fixed_values::Vector{<:AbstractVector{T}},
     op::F,
-    operators::OperatorEnum,
-    node_to_invert_at::N,
-    y::AbstractVector{T},
-    eval_kws::NamedTuple,
-) where {F,T,N<:AbstractExpressionNode{T,2}}
-    left_child = get_child(tree, 1)
-    right_child = get_child(tree, 2)
-
-    if any(Base.Fix1(===, node_to_invert_at), right_child)
-        (result_l, complete_l) = eval_tree_array(left_child, X, operators; eval_kws...)
-        !complete_l && return ResultOk(result_l, complete_l)
-        complete_inv_r = deg2_invert_right!(y, result_l, op)
-        (!complete_inv_r || is_bad_array(y)) && return ResultOk(y, false)
-        return _eval_inverse_tree_array(
-            right_child, X, operators, node_to_invert_at, y, eval_kws
-        )
-    else  # any(===(node_to_invert_at), left_child)
-        (result_r, complete_r) = eval_tree_array(right_child, X, operators; eval_kws...)
-        !complete_r && return ResultOk(result_r, complete_r)
-        complete_inv_l = deg2_invert_left!(y, result_r, op)
-        (!complete_inv_l || is_bad_array(y)) && return ResultOk(y, false)
-        return _eval_inverse_tree_array(
-            left_child, X, operators, node_to_invert_at, y, eval_kws
-        )
-    end
-end
-
-function deg1_invert!(y::AbstractVector, op::F) where {F}
-    op_inv = approx_inverse(op)
-    op_inv === nothing && return false
-    @inbounds @simd for i in eachindex(y)
-        y[i] = op_inv(y[i])
-    end
-    return true
-end
-
-function deg2_invert_right!(y::AbstractVector, l::AbstractVector, op::F) where {F}
-    @inbounds for i in eachindex(y, l)
-        op_inv = approx_inverse(Base.Fix1(op, l[i]))
-        op_inv === nothing && return false
-        y[i] = op_inv(y[i])
-    end
-    return true
-end
-
-function deg2_invert_left!(y::AbstractVector, r::AbstractVector, op::F) where {F}
-    @inbounds for i in eachindex(y, r)
-        op_inv = approx_inverse(Base.Fix2(op, r[i]))
+    ::Val{degree},
+    ::Val{child_to_invert},
+)::Bool where {T,Y<:AbstractVector{T},F,degree,child_to_invert}
+    @inbounds for i in eachindex(y)
+        args = ntuple(j -> j == child_to_invert ? y[i] : fixed_values[j][i], Val(degree))
+        op_inv = approx_inverse(op, Val(child_to_invert), args)
         op_inv === nothing && return false
         y[i] = op_inv(y[i])
     end

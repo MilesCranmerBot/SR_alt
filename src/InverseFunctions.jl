@@ -11,7 +11,7 @@ using ..CoreModule:
 #! format: on
 
 """
-    approx_inverse(f::Function)
+    approx_inverse(f)
 
 Create a function that, for x ∈ [0, ϵ], for some ϵ > 0,
 is the inverse of `f`. This means that, e.g., `abs` has
@@ -27,10 +27,32 @@ The default behavior for operators is to use InverseFunctions.jl.
     This API supports an experimental mutation and will change in minor version
     increments.
 """
-function approx_inverse(f::F) where {F<:Function}
-    i_f = InverseFunctions.inverse(f)
+function approx_inverse(f)
+    i_f = try
+        InverseFunctions.inverse(f)
+    catch e
+        e isa MethodError || rethrow()
+        return nothing
+    end
     i_f isa InverseFunctions.NoInverse && return nothing
     return i_f
+end
+
+struct FixArgument{I,F,A}
+    f::F
+    args::A
+end
+
+function (f::FixArgument{I})(x) where {I}
+    args = ntuple(i -> i == I ? x : f.args[i], Val(length(f.args)))
+    return f.f(args...)
+end
+
+approx_inverse(f, ::Val{1}, ::Tuple{Any}) = approx_inverse(f)
+approx_inverse(f, ::Val{1}, args::Tuple{Any,Any}) = approx_inverse(Base.Fix2(f, args[2]))
+approx_inverse(f, ::Val{2}, args::Tuple{Any,Any}) = approx_inverse(Base.Fix1(f, args[1]))
+function approx_inverse(f::F, ::Val{I}, args::A) where {F,I,A<:Tuple}
+    return approx_inverse(FixArgument{I,F,A}(f, args))
 end
 
 ###########################################################################
@@ -101,6 +123,14 @@ approx_inverse(f::Base.Fix2{typeof(safe_pow)}) = Base.Fix2(safe_pow, inv(f.x))
 # mod is not invertible: mod(x, m) = mod(x + k*m, m) for any integer k
 approx_inverse(::Base.Fix1{typeof(mod)}) = nothing
 approx_inverse(::Base.Fix2{typeof(mod)}) = nothing
+###########################################################################
+
+###########################################################################
+## Ternary operators ######################################################
+###########################################################################
+approx_inverse(f::FixArgument{1,typeof(fma)}) = y -> (y - f.args[3]) / f.args[2]
+approx_inverse(f::FixArgument{2,typeof(fma)}) = y -> (y - f.args[3]) / f.args[1]
+approx_inverse(f::FixArgument{3,typeof(fma)}) = y -> y - f.args[1] * f.args[2]
 ###########################################################################
 
 end
